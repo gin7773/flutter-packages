@@ -1373,6 +1373,7 @@ size_t PigeonInternalDeepHash(const ::flutter::EncodableValue& v) {
                  std::get_if<::flutter::EncodableMap>(&v)) {
     result = result * 31 + PigeonInternalDeepHash(*mv);
   } else {
+    // Older C++17 standard libraries require the std::variant base.
     std::visit(
         [&result](const auto& val) {
           using T = std::decay_t<decltype(val)>;
@@ -1384,7 +1385,7 @@ size_t PigeonInternalDeepHash(const ::flutter::EncodableValue& v) {
             result = result * 31 + PigeonInternalDeepHash(val);
           }
         },
-        v);
+        static_cast<const ::flutter::EncodableValue::super&>(v));
   }
   return result;
 }
@@ -1483,7 +1484,7 @@ std::string PigeonInternalToString(const ::flutter::EncodableValue& v) {
           return PigeonInternalToString(val);
         }
       },
-      v);
+      static_cast<const ::flutter::EncodableValue::super&>(v));
 }
 ''');
   }

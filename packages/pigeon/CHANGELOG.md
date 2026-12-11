@@ -1,3 +1,7 @@
+## 30.1.1
+
+* Fixes generated C++ hashing and string formatting on standard libraries that cannot visit `EncodableValue` directly.
+
 ## 30.1.0
 
 * Adds C++ Native Interop for Host APIs and Flutter APIs, with hybrid transport and named registrations.
