@@ -1,0 +1,151 @@
+// Copyright 2013 The Flutter Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show debugPrint, kReleaseMode;
+import 'package:flutter/services.dart' hide Size;
+import 'package:flutter/widgets.dart' hide Size;
+
+import 'messages.dart';
+
+void _check(bool condition, String message) {
+  // Unlike assert, this check also executes in a release build.
+  if (!condition) {
+    throw StateError(message);
+  }
+}
+
+class _Callbacks extends CppFlutterApi {
+  @override
+  Box mixed(int increment, Box value, String? label, Uint8List bytes) =>
+      Box(value: value.value + increment + bytes.fold(0, (int a, int b) => a + b), label: label);
+
+  @override
+  Future<int> delayed(int value) async {
+    await Future<void>.delayed(Duration.zero);
+    return value + 10;
+  }
+
+  @override
+  Future<void> pending() async {}
+
+  @override
+  void fail() => throw PlatformException(code: 'aot-dart-error', message: 'expected');
+
+  @override
+  Int32List? echoInt32(Int32List? value) => value;
+
+  @override
+  Choice? echoEnum(Choice? value) => value;
+}
+
+Future<void> _expectPlatformError(Future<void> Function() action, String code) async {
+  try {
+    await action();
+  } on PlatformException catch (error) {
+    _check(error.code == code, 'Expected $code, got ${error.code}');
+    return;
+  }
+  throw StateError('Expected PlatformException($code)');
+}
+
+/// Exercises the same native fixture from a desktop release application.
+Future<void> runNativeChecks() async {
+  final library = DynamicLibrary.open(
+    Platform.isWindows ? 'pigeon_cpp_test.dll' : 'libpigeon_cpp_test.so',
+  );
+  final int Function(Pointer<Uint8>, int, int) register = library
+      .lookupFunction<
+        Int64 Function(Pointer<Uint8>, Size, Int64),
+        int Function(Pointer<Uint8>, int, int)
+      >('fixture_register');
+  final void Function(int) unregister = library
+      .lookupFunction<Void Function(Int64), void Function(int)>('fixture_unregister');
+  final int id = using((Arena arena) {
+    final name = Uint8List.fromList(utf8.encode('aot-host'));
+    final Pointer<Uint8> pointer = arena<Uint8>(name.length);
+    pointer.asTypedList(name.length).setAll(0, name);
+    return register(pointer, name.length, 100);
+  });
+  _check(id > 0, 'Host registration failed');
+  final registrar = CppFlutterApiRegistrar();
+  final callbacks = _Callbacks();
+  var flutterRegistered = false;
+  try {
+    final CppTestApiForNativeInterop api = CppTestApiForNativeInterop.getInstance(
+      channelName: 'aot-host',
+    )!;
+    _check(api.add(23) == 123, 'Synchronous HostApi');
+    _check(api.echoString('中文\u0000🙂') == '中文\u0000🙂', 'UTF-8 and embedded NUL');
+    _check(api.echoInt32(null) == null, 'Nullable typed data');
+    final Box box = api.echoBox(Box(value: 7, label: 'object'));
+    _check(box.value == 7 && box.label == 'object', 'Codec data class');
+    _check(await api.delayed(value: 42) == 42, 'Asynchronous HostApi');
+    final facade = CppTestApi.createWithNativeInteropApi(messageChannelSuffix: 'aot-host');
+    _check(await facade.add(1) == 101, 'Future facade');
+    final int background = await Isolate.run(() async {
+      final CppTestApiForNativeInterop worker = CppTestApiForNativeInterop.getInstance(
+        channelName: 'aot-host',
+      )!;
+      return worker.add(1) + await worker.delayed(value: 1);
+    });
+    _check(background == 102, 'Background isolate');
+
+    registrar.register(callbacks, name: 'aot-dart');
+    flutterRegistered = true;
+    final Box response = await api.flutterMixed(
+      'aot-dart',
+      3,
+      Box(value: 4),
+      'callback',
+      Uint8List.fromList(<int>[5, 6]),
+    );
+    _check(response.value == 18 && response.label == 'callback', 'Hybrid FlutterApi');
+    _check(await api.flutterDelayed('aot-dart', 2) == 12, 'Worker-thread FlutterApi');
+    _check(await api.flutterEnum('aot-dart', Choice.second) == Choice.second, 'Enum result');
+    await _expectPlatformError(() => api.flutterFail('aot-dart'), 'aot-dart-error');
+    await _expectPlatformError(() async {
+      api.fail();
+    }, 'native-error');
+    registrar.unregister(callbacks, name: 'aot-dart');
+    flutterRegistered = false;
+    await _expectPlatformError(() => api.flutterPending('aot-dart'), 'missing');
+  } finally {
+    if (flutterRegistered) {
+      registrar.unregister(callbacks, name: 'aot-dart');
+    }
+    unregister(id);
+  }
+  _check(
+    CppTestApiForNativeInterop.getInstance(channelName: 'aot-host') == null,
+    'Host unregister',
+  );
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  String status;
+  try {
+    _check(kReleaseMode, 'Build this application with --release');
+    await runNativeChecks().timeout(const Duration(seconds: 30));
+    status = 'PIGEON_CPP_AOT_PASS';
+    debugPrint(status);
+  } catch (error, stack) {
+    status = 'PIGEON_CPP_AOT_FAIL\n$error';
+    debugPrint('$status\n$stack');
+  }
+  runApp(
+    Directionality(
+      textDirection: TextDirection.ltr,
+      child: Center(child: Text(status)),
+    ),
+  );
+}
